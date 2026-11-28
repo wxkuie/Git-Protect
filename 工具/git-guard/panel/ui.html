@@ -578,6 +578,15 @@
     return '';
   }
 
+  // 阻断原因分四级：红色=真的被挡住要处理；橙色=你自己的选择/需要知道；灰=中性；绿色=正常。
+  // 颜色和字重只表达「要不要管」，具体文案由 guard/panel 那边给，前端不猜。
+  var SEVERITY = {
+    marker: 'bad', gate: 'bad', recovery: 'bad', lock: 'bad', identity: 'bad', branch: 'bad', error: 'bad', reason: 'bad',
+    skip: 'warn', cooldown: 'warn', snooze: 'warn',
+    waiting: '', disabled: '', clean: 'good', ready: 'good'
+  };
+  function severityOf(kind) { var s = SEVERITY[kind]; return s === 'bad' ? 2 : (s === 'warn' ? 1 : (s ? 0 : (kind === 'clean' || kind === 'ready' ? -1 : 0))); }
+
   // 「为什么没提醒」：每个项目一行主原因，次要原因缩进跟在后面。
   // 数据来自 /api/projects 的 blockers（guard.stateBlockers + 快照状态），不在前端猜。
   function renderBlockers() {
@@ -594,20 +603,22 @@
     if (!running) html += '<li><span class="repo">监视</span><span class="why bad">没有运行：所有项目都不会提醒，点右下角「开始监视」</span></li>';
     rows.forEach(function (row) {
       var list = row.blockers || [];
-      var main = null;
+      // 主因取「最严重的那条」，不是列表里第一条：先被标记挡住、后面还跟着冷却时，要显示标记
+      var main = null, best = -2;
       for (var i = 0; i < list.length; i++) {
-        var b = list[i];
-        if (b.kind !== 'clean' && b.kind !== 'ready' && b.kind !== 'waiting') { main = b; break; }
+        var s = severityOf(list[i].kind);
+        if (s > best) { best = s; main = list[i]; }
       }
-      if (!main) main = list[0] || { kind: 'ready', text: '正常' };
-      var cls = (main.kind === 'clean' || main.kind === 'ready') ? 'good' : (main.kind === 'waiting' ? '' : 'bad');
+      if (!main) main = { kind: 'ready', text: '正常' };
+      var cls = SEVERITY[main.kind] || '';
       html += '<li><span class="repo">' + esc(shortRepo(row.path)) + '</span><span class="why ' + cls + '">' + esc(main.text || main.short || '') + '</span>';
       html += blockerButton(row.path, main);
       html += '</li>';
       list.forEach(function (b) {
         if (b === main) return;
-        if (b.kind === 'clean' || b.kind === 'ready' || b.kind === 'waiting') return;
-        html += '<li><span class="repo"></span><span class="why">· ' + esc(b.text || b.short || '') + '</span>' + blockerButton(row.path, b) + '</li>';
+        var s2 = SEVERITY[b.kind];
+        if (s2 !== 'bad' && s2 !== 'warn') return;   // 干净/等停手/已停用这类不占次要行
+        html += '<li><span class="repo"></span><span class="why ' + (s2 === 'bad' ? 'bad' : '') + '">· ' + esc(b.text || b.short || '') + '</span>' + blockerButton(row.path, b) + '</li>';
       });
     });
     box.innerHTML = html;
