@@ -258,13 +258,35 @@ test('环境自查识别缺 git、缺 pwsh、缺提交身份', () => {
   // git 都没有时不再追问提交身份（没有意义）
   assert.equal(noGit.items.some(i => i.id === 'identity'), false);
 
-  const noPwsh = inspectPrereqs({ exec: (f, a) => (f === 'pwsh' ? { ok: false, out: '' } : { ok: true, out: 'x' }) });
+  // 完全没有 PowerShell：才算缺
+  const noPwsh = inspectPrereqs({ exec: (f, a) => (f === 'pwsh' || f === 'powershell.exe' ? { ok: false, out: '' } : { ok: true, out: 'x' }) });
   assert.deepEqual(noPwsh.missing, ['pwsh']);
   assert.equal(noPwsh.items.find(i => i.id === 'pwsh').fix, 'download');
 
-  // 只有 5.1：版本号不够，也算缺
-  const oldPwsh = inspectPrereqs({ exec: (f, a) => (f === 'pwsh' ? { ok: true, out: '5' } : { ok: true, out: 'x' }) });
-  assert.deepEqual(oldPwsh.missing, ['pwsh']);
+  // 只有 Windows 自带的 5.1：够用，不该再拦人（弹窗脚本两个宿主都兼容）
+  const onlyLegacy = inspectPrereqs({ exec: (f, a) => (f === 'pwsh' ? { ok: false, out: '' } : (f === 'powershell.exe' ? { ok: true, out: '5' } : { ok: true, out: 'x' })) });
+  assert.equal(onlyLegacy.ok, true, '只有 5.1 时应当可用');
+  assert.match(onlyLegacy.items.find(i => i.id === 'pwsh').detail, /Windows PowerShell 5/);
+
+  // Git 太旧：--pathspec-from-file 要 2.25，否则每次提交都失败，要提前说清
+  const oldGit = inspectPrereqs({ exec: (f, a) => (f === 'git' && a[0] === '--version' ? { ok: true, out: 'git version 2.24.0.windows.1' } : { ok: true, out: '7' }) });
+  assert.equal(oldGit.ok, false);
+  assert.deepEqual(oldGit.missing, ['git']);
+  assert.match(oldGit.items.find(i => i.id === 'git').detail, /太旧/);
+
+  // 身份只配在仓库本地（公司常见）：不该判成没配
+  const repoLocal = inspectPrereqs({
+    exec: (f, a) => {
+      if (a.some(x => String(x).includes('PSVersionTable'))) return { ok: true, out: '7' };
+      if (f === 'git' && a[0] === '--version') return { ok: true, out: 'git version 2.53.0.windows.1' };
+      if (f === 'git' && a[0] === '-C' && a.includes('user.name')) return { ok: true, out: 'Repo User' };
+      if (f === 'git' && a[0] === '-C' && a.includes('user.email')) return { ok: true, out: 'repo@example.invalid' };
+      return { ok: false, out: '' };     // 全局身份为空
+    },
+    projects: ['D:/project/1']
+  });
+  assert.equal(repoLocal.ok, true, '仓库本地身份也要算数');
+  assert.match(repoLocal.items.find(i => i.id === 'identity').detail, /仓库本地/);
 
   const noId = inspectPrereqs({ exec: (f, a) => (a.includes('config') ? { ok: false, out: '' } : (a.some(x => String(x).includes('PSVersionTable')) ? { ok: true, out: '7' } : { ok: true, out: 'x' })) });
   assert.deepEqual(noId.missing, ['identity']);
@@ -1064,4 +1086,48 @@ test('连续重启不会把「监视启动」刷满活动页', () => {
   appendActivity({ kind: 'monitor-stop' });
   appendActivity({ kind: 'monitor-start', projects: 3 });
   assert.equal(starts(), before + 2, '中间隔了停止事件仍要单独记');
+});
+
+test('没有 PowerShell 7 时回退到系统自带的 5.1', () => {
+  // 空 PATH 里没有 pwsh，解析器应当直接走 System32 的 powershell.exe（绝对路径）
+  const script = "const g = await import('file:///D:/project/Git-Protect/工具/git-guard/guard.mjs'); console.log(g.shellPathForDisplay());";
+  const tmpFile = path.join(base, 'shell-probe.mjs');
+  fs.writeFileSync(tmpFile, script, 'utf8');
+  const env = { ...process.env };
+  delete env.GIT_GUARD_PWSH;
+  env.PATH = process.env.SystemRoot ? path.join(process.env.SystemRoot, 'System32') : 'C:\\Windows\\System32';
+  const r = spawnSync(process.execPath, [tmpFile], { encoding: 'utf8', env, windowsHide: true, timeout: 60000 });
+  const picked = String(r.stdout || '').trim();
+  assert.match(picked, /powershell\.exe$/i, '没有 pwsh 时必须回退到 powershell.exe，实际：' + picked);
+  assert.ok(!/pwsh(\.exe)?$/i.test(picked), '不能回退到不存在的 pwsh');
+  // 显式指定优先
+  const explicit = spawnSync(process.execPath, [tmpFile], { encoding: 'utf8', env: { ...process.env, GIT_GUARD_PWSH: 'my-pwsh.exe' }, windowsHide: true, timeout: 60000 });
+  assert.equal(String(explicit.stdout || '').trim(), 'my-pwsh.exe');
+});
+
+test('确认窗口在 Windows PowerShell 5.1 下也能跑', () => {
+  const legacy = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  if (!fs.existsSync(legacy)) return;   // 非 Windows 或没有 5.1：跳过
+  const r = fixture(); write(r, 'a.txt', 'legacy host');
+  const approval = { ...snapshot(r), message: '5.1 自检', id: 'legacy-host-' + Date.now(), proposedAt: Date.now() };
+  const file = path.join(base, 'approval-legacy-host.json');
+  fs.writeFileSync(file, JSON.stringify(approval), 'utf8');
+  const legacyRun = spawnRaw(folder, legacy, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', path.join(folder, 'window.ps1'), '-Approval', file, '-SelfTest', 'cancel', '-SelfTestExit', '-NodeExe', process.execPath]);
+  assert.equal(String(legacyRun.stdout || '').trim(), '"skipped"', '5.1 下取消按钮要输出 skipped');
+  assert.equal(legacyRun.status, 3, '「本次不提交」的退出码约定是 3，5.1 也要一致');
+});
+
+test('提交失败但 HEAD 没动时自动清理，不留下事务门禁', () => {
+  const r = fixture(); write(r, 'a.txt', 'signing fails');
+  // 模拟别人仓库里常见的「要求 GPG 签名但私钥不可用」：提交必然失败
+  git(r, 'config', 'commit.gpgsign', 'true');
+  git(r, 'config', 'user.signingkey', 'DEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEF');
+  const head = git(r, 'rev-parse', 'HEAD');
+  const a = approve(r);
+  const own = path.join(process.env.GIT_GUARD_STATE, 'transaction-' + digest(a.repo) + '.json');
+  assert.throws(() => commit(a), /提交没有发生/);
+  assert.equal(fs.existsSync(own), false, 'HEAD 没动就不该留下事务门禁');
+  assert.equal(fs.existsSync(path.join(r, '.git', 'index.lock')), false, '不该留下索引锁');
+  assert.equal(git(r, 'rev-parse', 'HEAD'), head, 'HEAD 不能被改动');
+  assert.match(git(r, 'status', '--porcelain'), /M a\.txt/, '工作区改动要保持原样');
 });

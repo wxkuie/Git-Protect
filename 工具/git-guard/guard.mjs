@@ -25,9 +25,30 @@ function identityPath(value) {
 function canonical(repo) { return identityPath(fs.realpathSync.native(path.resolve(repo))); }
 function repoKey(repo) { return key(canonical(repo)); }
 const gitExe = arg('--git-exe', process.env.GIT_GUARD_GIT || 'git');
-const pwshExe = arg('--pwsh-exe', process.env.GIT_GUARD_PWSH || 'pwsh');
+const pwshArg = arg('--pwsh-exe', process.env.GIT_GUARD_PWSH || '');
 env.GIT_GUARD_GIT = gitExe;
-env.GIT_GUARD_PWSH = pwshExe;
+env.GIT_GUARD_PWSH = pwshArg;
+// 弹窗宿主：显式指定优先；否则优先 PowerShell 7（启动快），没有就退回 Windows 自带的 5.1。
+// 只有 5.1 的机器很常见（Windows 自带，pwsh 要另装），硬性要求 7 会让「装完不能弹窗」。
+// 解析只做一次，且只在真要弹窗时才跑，不影响首轮快照。
+let shellResolved = null;
+function shellPath() {
+  if (pwshArg) return pwshArg;
+  if (shellResolved) return shellResolved;
+  const candidates = ['pwsh'];
+  if (process.platform === 'win32') {
+    candidates.push(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), 'powershell.exe');
+  }
+  for (const exe of candidates) {
+    try {
+      const probe = spawnSync(exe, ['-NoProfile', '-Command', 'exit 0'], { windowsHide: true, stdio: 'ignore', timeout: 15000 });
+      if (!probe.error && probe.status === 0) { shellResolved = exe; return exe; }
+    } catch (e) {}
+  }
+  shellResolved = 'pwsh';   // 都找不到：保留原行为，前置检查会挡住启动监视
+  return shellResolved;
+}
+export function shellPathForDisplay() { return shellPath(); }
 function git(repo, args, options = {}) {
   const p = spawnSync(gitExe, args, { cwd: repo, env: { ...env, ...options.env }, input: options.input, maxBuffer: 64 * 1024 * 1024, windowsHide: true, timeout: 45000 });
   if (p.error || p.status !== 0) throw new Error((p.stderr || '').toString().trim() || p.error?.message || `git ${args[0]} failed (${p.status})`);
@@ -630,6 +651,23 @@ export function commit(approval) {
       const message = indexPublished ? '提交已生成，结果记录待核对' : '提交已生成，索引待恢复';
       throw Object.assign(new Error(`${message}；提交号 ${committed || '未知，请核对 HEAD'}；恢复候选 ${nextIndex}`), { code: 'COMMIT_RECOVERY_REQUIRED', ...record, recoveryFile: path.join(state, name), recoveryWritten, transactionFile });
     }
+    // 提交进程失败、但 HEAD 没有前进：说明这次提交根本没发生（GPG 签名失败、磁盘满、
+    // 杀毒软件拦写等）。这种情况没有需要人工核对的东西，自动清掉门禁；
+    // 只有 HEAD 真的变了（例如 post-commit hook 失败）才保留，那种必须人看。
+    if (!commitCreated && transactionReady) {
+      let headNow = '';
+      try { headNow = git(repo, ['rev-parse', '--verify', 'HEAD^{commit}']); } catch (e2) { headNow = ''; }
+      if (headNow === (before.head || '')) {
+        try { fs.unlinkSync(transactionFile); } catch (e2) {}
+        try { fs.unlinkSync(path.join(state, attempt)); } catch (e2) {}
+        transactionOwned = false; transactionReady = false; preserve = false;
+        const first = String(e.message || '').split(/\r?\n/).filter(Boolean)[0] || '未知错误';
+        const hint = /gpg|sign/i.test(String(e.message))
+          ? '。这个仓库要求 GPG 签名，工具不代签；请在仓库里关掉 commit.gpgsign，或手工提交'
+          : '';
+        throw new Error('提交没有发生（' + first + '），已自动清理事务' + hint);
+      }
+    }
     if (transactionReady) throw new Error(`${e.message}；未完成事务门禁保持，请先核对：${transactionFile}`);
     throw e;
   } finally {
@@ -824,11 +862,13 @@ export function startMonitor(config = {}, notify) {
     save(f, a); open.set(repo, a);
     appendActivity({ kind: 'prompt', repo, count: Array.isArray(s.changes) ? s.changes.length : null, approvalId: a.id });
     if (notify) { notify(a, (code) => finishProposal(repo, a, code)); return; }
-    const args = ['-NoProfile', '-STA', '-File', path.join(home, 'window.ps1'), '-Approval', path.join(state, f), '-NodeExe', process.execPath];
+    // -ExecutionPolicy Bypass：执行策略为 Restricted/AllSigned 的机器、以及从 zip 解压出来带网络标记的
+    // 脚本，不加这一句会「弹窗永远不出现而且不报错」。
+    const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', path.join(home, 'window.ps1'), '-Approval', path.join(state, f), '-NodeExe', process.execPath];
     // 仅测试用：让弹窗自己按下指定按钮并退出，全程隐藏，避免验证时在屏幕上闪窗
     const selftest = process.env.GIT_GUARD_SELFTEST;
     if (selftest) args.push('-SelfTest', selftest, '-SelfTestExit');
-    const child = spawn(pwshExe, args, { windowsHide: true, stdio: 'ignore', env });
+    const child = spawn(shellPath(), args, { windowsHide: true, stdio: 'ignore', env });
     // 记下窗口进程，重启时据此判断「屏幕上是否真的还有一个窗口在等」
     if (child.pid) save(`window-${a.id}.json`, { pid: child.pid, repo: repo, time: new Date().toISOString() });
     child.on('error', () => { open.delete(repo); tracker.items.delete(repo); });

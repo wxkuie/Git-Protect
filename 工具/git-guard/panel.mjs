@@ -514,7 +514,7 @@ const server = http.createServer(async function (req, res) {
       return;
     }
     if (req.method === 'GET' && url.pathname === '/api/prereq') {
-      const report = inspectPrereqs();
+      const report = inspectPrereqs({ projects: enabledProjectPaths() });
       send(res, 200, Object.assign({}, report, { downloads: listDownloads() }));
       return;
     }
@@ -661,8 +661,17 @@ function startDownload(what) {
   return id;
 }
 
+// 身份可能配在各个被监视仓库的本地配置里（--local），自查时要带上这些仓库
+function enabledProjectPaths() {
+  try {
+    return (readConfig().projects || [])
+      .filter(function (p) { return p && p.enabled !== false && typeof p.path === 'string' && p.path; })
+      .map(function (p) { return p.path; });
+  } catch (e) { return []; }
+}
+
 export function prereqBlocked() {
-  const report = inspectPrereqs();
+  const report = inspectPrereqs({ projects: enabledProjectPaths() });
   return report.ok ? null : report;
 }
 

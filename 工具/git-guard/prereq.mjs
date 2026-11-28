@@ -21,31 +21,64 @@ export function runCommand(file, args, opts) {
 
 function firstLine(text) { return String(text || '').split(/\r?\n/).filter(Boolean)[0] || ''; }
 
-// 检查 git：这个工具所有的提交动作都靠它
+// 检查 git：这个工具所有的提交动作都靠它。
+// 提交时用 --pathspec-from-file（git 2.25 才有），版本太旧会每次提交都失败，所以要提前说明。
+export const MIN_GIT = [2, 25];
 export function checkGit(exec) {
   const r = exec('git', ['--version']);
   if (!r.ok) return { id: 'git', ok: false, title: 'Git', detail: '没找到 git，这个工具靠 git 提交，装好它才能用。', fix: 'download' };
-  return { id: 'git', ok: true, title: 'Git', detail: firstLine(r.out), fix: null };
-}
-
-// 检查 PowerShell 7：只有「弹窗提醒」模式需要它；缺了会静默不弹窗，所以要在入口拦住
-export function checkPwsh(exec) {
-  const r = exec('pwsh', ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major']);
-  if (!r.ok) return { id: 'pwsh', ok: false, title: 'PowerShell 7', detail: '没找到 pwsh。确认提交的窗口需要它，缺了会什么都不发生。', fix: 'download' };
-  const major = Number(firstLine(r.out));
-  if (!Number.isFinite(major) || major < 7) {
-    return { id: 'pwsh', ok: false, title: 'PowerShell 7', detail: '当前的 PowerShell 版本是 ' + firstLine(r.out) + '，需要 7 或更高。', fix: 'download' };
+  const line = firstLine(r.out);
+  const m = /(\d+)\.(\d+)/.exec(line);
+  if (m) {
+    const major = Number(m[1]), minor = Number(m[2]);
+    if (major < MIN_GIT[0] || (major === MIN_GIT[0] && minor < MIN_GIT[1])) {
+      return {
+        id: 'git', ok: false, title: 'Git', detail: line + ' 太旧了：需要 ' + MIN_GIT.join('.') + ' 或更新，否则提交会一直失败。',
+        fix: 'download', commands: ['升级 Git for Windows 后点「重新检测」']
+      };
+    }
   }
-  return { id: 'pwsh', ok: true, title: 'PowerShell 7', detail: '版本 ' + firstLine(r.out), fix: null };
+  return { id: 'git', ok: true, title: 'Git', detail: line, fix: null };
 }
 
-// 检查提交身份：缺了 git commit 必然失败，提前拦住比事后报错好
-export function checkIdentity(exec) {
+// 检查 PowerShell：弹窗靠它画。优先 PowerShell 7（启动快），没有就用 Windows 自带的 5.1——
+// 窗口脚本两边都兼容，所以「只有 5.1」不再是错误，不需要用户额外装东西。
+export function checkPwsh(exec) {
+  const pwsh = exec('pwsh', ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major']);
+  if (pwsh.ok) {
+    const major = Number(firstLine(pwsh.out));
+    if (Number.isFinite(major) && major >= 7) return { id: 'pwsh', ok: true, title: 'PowerShell', detail: 'PowerShell ' + firstLine(pwsh.out), fix: null };
+  }
+  const legacy = exec('powershell.exe', ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major']);
+  if (legacy.ok) {
+    const major = Number(firstLine(legacy.out));
+    if (Number.isFinite(major) && major >= 5) {
+      return { id: 'pwsh', ok: true, title: 'PowerShell', detail: 'Windows PowerShell ' + firstLine(legacy.out) + '（够用；装 PowerShell 7 启动会快一点）', fix: null };
+    }
+  }
+  return { id: 'pwsh', ok: false, title: 'PowerShell', detail: '找不到可用的 PowerShell（5.1 或 7 都行）。弹窗靠它画，缺了会什么都不发生。', fix: 'download' };
+}
+
+// 检查提交身份：缺了 git commit 必然失败，提前拦住比事后报错好。
+// 很多公司仓库把身份配在仓库本地（git config --local），只看全局会误判成「没配」。
+export function checkIdentity(exec, projects) {
   const name = exec('git', ['config', '--get', 'user.name']);
   const mail = exec('git', ['config', '--get', 'user.email']);
-  const hasName = name.ok && !!name.out;
-  const hasMail = mail.ok && !!mail.out;
-  if (hasName && hasMail) return { id: 'identity', ok: true, title: '提交身份', detail: name.out + ' <' + mail.out + '>', fix: null };
+  let hasName = name.ok && !!name.out;
+  let hasMail = mail.ok && !!mail.out;
+  let where = '全局';
+  if ((!hasName || !hasMail) && Array.isArray(projects)) {
+    for (const repo of projects) {
+      if (typeof repo !== 'string' || !repo) continue;
+      const n = exec('git', ['-C', repo, 'config', '--get', 'user.name']);
+      const m = exec('git', ['-C', repo, 'config', '--get', 'user.email']);
+      if (n.ok && n.out && m.ok && m.out) {
+        name.out = n.out; mail.out = m.out; hasName = true; hasMail = true; where = '仓库本地（' + repo + '）';
+        break;
+      }
+    }
+  }
+  if (hasName && hasMail) return { id: 'identity', ok: true, title: '提交身份', detail: where + '：' + name.out + ' <' + mail.out + '>', fix: null };
   const missing = [!hasName ? 'user.name' : '', !hasMail ? 'user.email' : ''].filter(Boolean).join(' 和 ');
   return {
     id: 'identity',
@@ -70,7 +103,7 @@ export function inspectPrereqs(opts) {
   if (!only || only.has('pwsh')) items.push(checkPwsh(exec));
   // 连 git 都没有的时候，「提交身份」这项没有意义（git 都跑不起来），先不报免得吓人
   const gitItem = items.find(function (x) { return x.id === 'git'; });
-  if ((!only || only.has('identity')) && (!gitItem || gitItem.ok)) items.push(checkIdentity(exec));
+  if ((!only || only.has('identity')) && (!gitItem || gitItem.ok)) items.push(checkIdentity(exec, options.projects));
   // 仅测试用：GIT_GUARD_PREREQ_FAKE=pwsh 可以把某项强制标成缺失，
   // 免得为了测「缺依赖」去真的卸载软件。生产环境下这个变量没人设。
   const fake = String((options.env || process.env).GIT_GUARD_PREREQ_FAKE || '').split(',').map(function (s) { return s.trim(); }).filter(Boolean);

@@ -57,11 +57,11 @@ flowchart LR
 
 | 依赖 | 用途 | 缺了会怎样 |
 | --- | --- | --- |
-| [Git for Windows](https://git-scm.com/download/win) | 所有提交都靠它 | 完全不能用 |
-| [PowerShell 7](https://aka.ms/powershell)（`pwsh`） | 「弹窗提醒」的确认窗口是它画的 | 窗口永远不出现，而且不报错（Windows 自带的是 5.1，`pwsh` 要另装） |
-| Git 提交身份（`user.name` / `user.email`） | `git commit` 的必要条件 | 提交必然失败 |
+| [Git for Windows](https://git-scm.com/download/win) **2.25 或更新** | 所有提交都靠它 | 完全不能用；版本太旧会每次提交都失败 |
+| PowerShell **5.1 或 7** | 「弹窗提醒」的确认窗口是它画的 | 完全没有 PowerShell 才会不弹窗（Windows 自带 5.1，够用；装了 [PowerShell 7](https://aka.ms/powershell) 启动更快） |
+| Git 提交身份（`user.name` / `user.email`） | `git commit` 的必要条件 | 提交必然失败（全局或仓库本地配都行） |
 
-装完不等于能用，所以程序启动时会先自查这三项：缺哪项就把界面挡住，说明缺什么；Git 和 PowerShell 7 可以直接点按钮下安装包（下到你的下载文件夹，安装仍由你自己双击完成），装好点「重新检测」即可。
+装完不等于能用，所以程序启动时会先自查：缺什么就把界面挡住并说明怎么补；Git 版本太旧或完全没有 PowerShell 时，可以直接点按钮下安装包（下到你的下载文件夹，安装仍由你自己双击完成），装好点「重新检测」即可。
 
 ## 安装
 
@@ -104,10 +104,11 @@ flowchart LR
 - 打包后约 350 MB（Electron 运行时占绝大部分），安装器 155 MB
 - 没代码签名，SmartScreen 会提示
 - 只做本地提交，不推送远程
+- 仓库要求 GPG 签名（`commit.gpgsign`）时工具不代签：会明确提示你去手工提交，不会静默失败，也不会把仓库卡住
 
 ## 从源码跑
 
-需要 Node.js 20+、Git、PowerShell 7。
+需要 Node.js 20+、Git 2.25+、PowerShell（5.1 或 7 都行）。
 
 ```bash
 npm install          # 只有 Electron 和打包工具，运行时零依赖

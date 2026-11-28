@@ -1,3 +1,5 @@
+﻿# 确认窗口。宿主：优先 PowerShell 7（pwsh），没有就用 Windows 自带的 PowerShell 5.1。
+# 注意：本文件必须保存为 UTF-8 with BOM，否则 5.1 会按 ANSI 读，中文注释和字符串会把语法弄坏。
 param(
     [Parameter(Mandatory)][string]$Approval,
     [ValidateSet('', 'confirm', 'cancel', 'snooze')][string]$SelfTest = '',
@@ -20,7 +22,11 @@ function Get-ExitCode([string]$outcome) {
 }
 
 $data = Get-Content -LiteralPath $Approval -Raw -Encoding UTF8 | ConvertFrom-Json
-$approvalHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($Approval))).ToLowerInvariant()
+# 这里刻意不用 [Convert]::ToHexString / SHA256::HashData：那是 .NET 5+ 的 API，
+# Windows 自带的 PowerShell 5.1（.NET Framework 4.x）没有。下面的写法两边都能跑。
+$sha256 = [Security.Cryptography.SHA256]::Create()
+try { $hashBytes = $sha256.ComputeHash([IO.File]::ReadAllBytes($Approval)) } finally { $sha256.Dispose() }
+$approvalHash = (($hashBytes | ForEach-Object { $_.ToString('x2') }) -join '')
 $guardScript = Join-Path $PSScriptRoot 'guard.mjs'
 $nl = [string][char]13 + [char]10
 
@@ -59,7 +65,7 @@ if ($SelfTestTimer) {
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
-Add-Type -ReferencedAssemblies @([System.Windows.Forms.Form].Assembly.Location, [System.Drawing.Point].Assembly.Location, [System.ComponentModel.Component].Assembly.Location, [System.Runtime.GCSettings].Assembly.Location) -TypeDefinition @'
+Add-Type -WarningAction SilentlyContinue -ReferencedAssemblies @([System.Windows.Forms.Form].Assembly.Location, [System.Drawing.Point].Assembly.Location, [System.ComponentModel.Component].Assembly.Location, [System.Runtime.GCSettings].Assembly.Location) -TypeDefinition @'
 using System.Windows.Forms;
 public class QuietGitGuardForm : Form {
     protected override bool ShowWithoutActivation { get { return true; } }
