@@ -39,7 +39,10 @@
   .pane[hidden] { display: none !important; }
   /* 「活动」页内容比原来的原始日志多，整页自己滚，列表不再各自截断 */
   .pane.logpane { display: flex; flex-direction: column; overflow-y: auto; }
-  .logpane .evlist { max-height: none; }
+  /* 子项必须 flex:0 0 auto：否则两段列表会被 flex 压扁成各自的小滚动窗口，
+     上面「现在为什么没提醒」只剩两行高、第三行藏在内部滚动条里（0.8.21 的真实反馈）。 */
+  .logpane > * { flex: 0 0 auto; }
+  .logpane .evlist { max-height: none; overflow: visible; }
   .logpane pre.log { flex: 0 0 auto; max-height: 260px; }
   .rawlog { margin-top: 12px; }
   .rawlog summary { cursor: pointer; font-size: 12px; color: var(--muted); padding: 6px 0; }
