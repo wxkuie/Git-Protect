@@ -43,6 +43,29 @@
      上面「现在为什么没提醒」只剩两行高、第三行藏在内部滚动条里（0.8.21 的真实反馈）。 */
   .logpane > * { flex: 0 0 auto; }
   .logpane .evlist { max-height: none; overflow: visible; }
+  /* 分层：上半是状态卡（底色+描边+内边距），下半是时间线，中间用留白和分隔线断开 */
+  .statuscard { background: #F8FAFC; border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px 4px; }
+  .statushead { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; margin-bottom: 6px; }
+  .sectiontitle { margin: 0; font-size: 14px; font-weight: 600; color: #111827; letter-spacing: .2px; }
+  .sectionsub { margin: 5px 0 0; font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+  .sectionhead { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 22px 0 4px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+  .sectioncount { font-size: 11.5px; color: var(--muted); }
+  /* 字重层级：项目名等宽半粗深色；原因按严重度上色，只有「挡住提醒」才加粗 */
+  .blocklist li { padding: 9px 0; align-items: flex-start; }
+  .blocklist .repo { flex: 0 0 106px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; font-weight: 600; color: #111827; }
+  .blocklist .why { flex: 1; font-size: 12.5px; line-height: 1.55; color: #6B7280; }
+  .blocklist .why.bad { color: #B91C1C; font-weight: 600; }
+  .blocklist .why.warn { color: #B45309; font-weight: 600; }
+  .blocklist .why.good { color: #15803D; }
+  /* 时间线：时间和项目名压暗当背景信息，事件正文才是主体；例行启停再压一档 */
+  .evlistlog li { padding: 6px 0; }
+  .evlistlog .t { flex: 0 0 auto; font-size: 11px; color: #9CA3AF; font-variant-numeric: tabular-nums; }
+  .evlistlog .repo { flex: 0 0 106px; font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: #9CA3AF; }
+  .evlistlog .what { flex: 1; font-size: 12px; color: #374151; white-space: normal; }
+  .evlistlog li.noise .what { color: #9CA3AF; }
+  .evlistlog .what.bad { color: #B91C1C; font-weight: 600; }
+  .evlistlog .what.warn { color: #B45309; font-weight: 600; }
+  .evlistlog .what.good { color: #15803D; font-weight: 600; }
   .logpane pre.log { flex: 0 0 auto; max-height: 260px; }
   .rawlog { margin-top: 12px; }
   .rawlog summary { cursor: pointer; font-size: 12px; color: var(--muted); padding: 6px 0; }
@@ -231,15 +254,22 @@
 
 
     <section class="pane logpane" data-pane="log" hidden>
-      <div class="panehead">
-        <span class="h">现在为什么没提醒</span>
-        <button class="small" id="logBtn">刷新</button>
+      <div class="statuscard">
+        <div class="statushead">
+          <div class="statuscopy">
+            <h2 class="sectiontitle">现在为什么没提醒</h2>
+            <p class="sectionsub">每个项目此刻卡在哪。挡住提醒的标红，右侧是能直接做的动作。</p>
+          </div>
+          <button class="small" id="logBtn">刷新</button>
+        </div>
+        <ul class="evlist blocklist" id="blockList"></ul>
       </div>
-      <ul class="evlist" id="blockList"></ul>
-      <div class="panehead" style="margin-top:14px">
-        <span class="h">最近活动</span>
+
+      <div class="sectionhead">
+        <h2 class="sectiontitle">最近活动</h2>
+        <span class="sectioncount" id="evCount"></span>
       </div>
-      <ul class="evlist" id="evList"></ul>
+      <ul class="evlist evlistlog" id="evList"></ul>
       <details class="rawlog">
         <summary>原始监视输出（排查用）</summary>
         <pre class="log" id="log">（暂无日志）</pre>
@@ -556,12 +586,12 @@
     if (!rows.length) {
       // 首次打开时 /api/projects 还在跑快照，写「还没有项目」会让人以为配置丢了
       var waiting = state.monitor && state.monitor.running;
-      box.innerHTML = '<li class="empty" style="border:none;padding:10px 0">' + (waiting ? '正在读取项目状态…' : '还没有项目') + '</li>';
+      box.innerHTML = '<li class="empty" style="border:none;padding:10px 0">' + (waiting ? '正在读取项目状态…' : '还没有项目，先去「项目」页添加') + '</li>';
       return;
     }
     var html = '';
     var running = state.monitor && state.monitor.running;
-    if (!running) html += '<li><span class="r">监视没有运行</span><span class="bad">所有项目都不会提醒；点右下角「开始监视」</span></li>';
+    if (!running) html += '<li><span class="repo">监视</span><span class="why bad">没有运行：所有项目都不会提醒，点右下角「开始监视」</span></li>';
     rows.forEach(function (row) {
       var list = row.blockers || [];
       var main = null;
@@ -570,14 +600,14 @@
         if (b.kind !== 'clean' && b.kind !== 'ready' && b.kind !== 'waiting') { main = b; break; }
       }
       if (!main) main = list[0] || { kind: 'ready', text: '正常' };
-      var cls = (main.kind === 'clean' || main.kind === 'ready') ? 'good' : (main.kind === 'waiting' ? 'm' : 'bad');
-      html += '<li><span class="r" style="flex:0 0 96px">' + esc(shortRepo(row.path)) + '</span><span class="' + cls + '" style="flex:1">' + esc(main.text || main.short || '') + '</span>';
+      var cls = (main.kind === 'clean' || main.kind === 'ready') ? 'good' : (main.kind === 'waiting' ? '' : 'bad');
+      html += '<li><span class="repo">' + esc(shortRepo(row.path)) + '</span><span class="why ' + cls + '">' + esc(main.text || main.short || '') + '</span>';
       html += blockerButton(row.path, main);
       html += '</li>';
       list.forEach(function (b) {
         if (b === main) return;
         if (b.kind === 'clean' || b.kind === 'ready' || b.kind === 'waiting') return;
-        html += '<li><span class="r" style="flex:0 0 96px"></span><span class="m" style="flex:1">· ' + esc(b.text || b.short || '') + '</span>' + blockerButton(row.path, b) + '</li>';
+        html += '<li><span class="repo"></span><span class="why">· ' + esc(b.text || b.short || '') + '</span>' + blockerButton(row.path, b) + '</li>';
       });
     });
     box.innerHTML = html;
@@ -587,7 +617,12 @@
   function renderActivity() {
     var box = el('evList');
     var list = state.activity || [];
-    if (!list.length) { box.innerHTML = '<li class="empty" style="border:none;padding:10px 0">还没有活动记录</li>'; return; }
+    if (!list.length) {
+      el('evCount').textContent = '';
+      box.innerHTML = '<li class="empty" style="border:none;padding:10px 0">还没有活动记录</li>';
+      return;
+    }
+    el('evCount').textContent = '最近 ' + Math.min(list.length, 120) + ' 条';
     box.innerHTML = list.slice(0, 120).map(function (ev) {
       var when = localStamp(ev.time);
       var name = ev.repo ? shortRepo(ev.repo) : '—';
@@ -596,8 +631,8 @@
       else if (kind === 'prompt') { cls = 'warn'; text = '弹窗提醒' + (ev.count != null ? '（' + ev.count + ' 个文件）' : ''); }
       else if (kind === 'skip') { text = '选了「本次不提交」' + (ev.count != null ? '（' + ev.count + ' 个文件）' : ''); }
       else if (kind === 'snooze') { text = '选了「稍后提醒」，' + localStamp(ev.until) + ' 前不打扰'; }
-      else if (kind === 'close') { text = '直接关闭了弹窗（进入冷却）' + (ev.count != null ? '，' + ev.count + ' 个文件未提交' : ''); }
-      else if (kind === 'invalidate') { text = '确认失效' + (ev.detail ? '：' + ev.detail : ''); }
+      else if (kind === 'close') { cls = 'warn'; text = '直接关闭了弹窗（进入冷却）' + (ev.count != null ? '，' + ev.count + ' 个文件未提交' : ''); }
+      else if (kind === 'invalidate') { cls = 'warn'; text = '确认失效' + (ev.detail ? '：' + ev.detail : ''); }
       else if (kind === 'recover') { text = '清理了提交收尾' + (ev.repaired && ev.repaired.length ? '（对齐 ' + ev.repaired.join('、') + '）' : ''); }
       else if (kind === 'lock-clear') { cls = 'warn'; text = '清理了残留的 index.lock'; }
       else if (kind === 'marker-begin') { text = '开始运行标记 ' + (ev.token || ''); }
@@ -607,7 +642,10 @@
       else if (kind === 'auto-cap') { cls = 'warn'; text = '改动太多（' + ev.count + ' 个文件），超过自动提交上限，改为弹窗'; }
       else if (kind === 'auto-fail') { cls = 'bad'; text = '自动提交失败：' + (ev.detail || ''); }
       else { text = kind + (ev.detail ? '：' + ev.detail : ''); }
-      return '<li><span class="t">' + esc(when) + '</span><span class="r" style="flex:0 0 96px">' + esc(name) + '</span><span class="' + cls + '" style="flex:1">' + esc(text) + '</span></li>';
+      // 例行启停这类事件压暗：它们只说明「进程在」，不是需要人关心的事
+      var noise = kind === 'monitor-start' || kind === 'monitor-stop';
+      var weight = noise ? '' : (cls === 'm' ? '' : cls);
+      return '<li class="' + (noise ? 'noise' : '') + '"><span class="t">' + esc(when) + '</span><span class="repo">' + esc(name) + '</span><span class="what ' + weight + '">' + esc(text) + '</span></li>';
     }).join('');
   }
 
