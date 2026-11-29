@@ -11,6 +11,7 @@ import { scan, recoveryReport, clearRecovery, useStateDir, readActivity, marker,
 // 状态行与分支列表在工作线程里算：同步 git 会卡住整个 HTTP 服务（实测单次重算 5 秒）
 import { projectRows, branchList as branchListSync, currentBranchOf } from './panel-facts.mjs';
 import { inspectPrereqs, pickGitAsset, pickPowerShellMsi, pickMirrorGitTag, mirrorGitAsset, downloadDir, GIT_RELEASES_API, PS_RELEASES_API, GIT_MIRROR_LISTING } from './prereq.mjs';
+import { checkForUpdate, RELEASES_PAGE, QUARK_URL } from './update.mjs';
 import https from 'node:https';
 import os from 'node:os';
 
@@ -26,7 +27,7 @@ let logPath = path.join(stateDir, 'panel-monitor.log');
 // 配置面只留三样全局项（模式、停手时长、提交说明）加项目列表：
 // 逐项目设模式/说明/停手只会让人反复点，习惯本来也是全局的。
 // 轮询与冷却保留默认值，不再暴露到界面。
-const DEFAULTS = { mode: 'remind', idleSeconds: 600, pollSeconds: 30, cooldownSeconds: 7200, autoStart: false, projects: [] };
+const DEFAULTS = { mode: 'remind', idleSeconds: 600, pollSeconds: 30, cooldownSeconds: 7200, autoStart: false, checkUpdates: true, projects: [] };
 const LIMITS = { idleSeconds: [5, 86400], pollSeconds: [5, 3600], cooldownSeconds: [60, 604800] };
 const MODES = ['remind', 'notify', 'silent'];
 
@@ -55,6 +56,7 @@ function normalize(input) {
     }
     if (typeof input.mode === 'string' && MODES.indexOf(input.mode) >= 0) out.mode = input.mode;
     if (typeof input.autoStart === 'boolean') out.autoStart = input.autoStart;
+    if (typeof input.checkUpdates === 'boolean') out.checkUpdates = input.checkUpdates;
     out.projects = Array.isArray(input.projects) ? input.projects.map(normalizeProject) : [];
   }
   return out;
@@ -453,6 +455,8 @@ const server = http.createServer(async function (req, res) {
       // 界面只负责它自己管理的字段；请求里没带 autoStart 时保留原值。
       // 否则「开着开机自启、改完停手分钟数点保存」会把它悄悄改回 false（0.8.20 修）。
       if (incoming && typeof incoming === 'object' && incoming.autoStart === undefined) config.autoStart = !!(previous && previous.autoStart);
+      // 同理：界面没带 checkUpdates 时保留原值，别把用户关掉的更新检查又打开
+      if (incoming && typeof incoming === 'object' && incoming.checkUpdates === undefined) config.checkUpdates = !(previous && previous.checkUpdates === false);
       writeConfig(config);
       const wasRunning = monitorRunning();
       const monitor = wasRunning ? await restartMonitor() : monitorStatus();
@@ -542,6 +546,39 @@ const server = http.createServer(async function (req, res) {
       return;
     }
 
+    if (req.method === 'GET' && url.pathname === '/api/update') {
+      const config = readConfig();
+      const current = appVersion();
+      // 关掉更新检查就如实说「没开」，不要偷偷联网
+      if (config.checkUpdates === false) {
+        send(res, 200, { enabled: false, hasUpdate: false, current: current, pageUrl: RELEASES_PAGE, quarkUrl: QUARK_URL });
+        return;
+      }
+      const force = url.searchParams.get('force') === '1';
+      // 手动检查（force=1&ignoreSkip=1）不受「跳过这个版本」限制
+      const ignoreSkip = url.searchParams.get('ignoreSkip') === '1';
+      const fresh = updateCache && !ignoreSkip && (Date.now() - updateCache.at) < UPDATE_CACHE_MS;
+      if (!force && fresh) { send(res, 200, Object.assign({ enabled: true }, updateCache.data)); return; }
+      const data = await runUpdateCheck(current, ignoreSkip);
+      updateCache = { at: Date.now(), data: data };
+      send(res, 200, Object.assign({ enabled: true }, data));
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/update/skip') {
+      const body = await readBody(req);
+      const version = String(body.version || '').trim();
+      if (!/^\d+\.\d+\.\d+$/.test(version)) throw fail('版本号不合法', 400);
+      if (!writeSkipVersion(version)) throw fail('记不住这个版本：写状态目录失败（' + skipFile() + '）', 500);
+      updateCache = null;
+      send(res, 200, { ok: true, version: version });
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/open-url') {
+      const body = await readBody(req);
+      send(res, 200, openExternalUrl(body.url));
+      return;
+    }
+
     send(res, 404, { error: '未知路径：' + url.pathname });
   } catch (e) {
     send(res, e.status || 500, { error: e.message });
@@ -565,10 +602,63 @@ function listDownloads() {
   return out;
 }
 
+// 版本号从应用根的 package.json 读：面板在 <app>/工具/git-guard/ 下面
+function appVersion() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(here, '..', '..', 'package.json'), 'utf8'));
+    return String(pkg.version || '');
+  } catch (e) { return ''; }
+}
+
+// 更新检查结果缓存：界面每次打开都会问一遍，没必要每次都打 GitHub 接口（未登录是 60 次/小时）
+let updateCache = null;
+const UPDATE_CACHE_MS = 10 * 60 * 1000;
+// 用户点过「跳过这个版本」就记在状态目录里，重启后也不再提示这一版
+function skipFile() { return path.join(stateDir, 'update-skip.json'); }
+function readSkipVersion() {
+  try { const v = JSON.parse(fs.readFileSync(skipFile(), 'utf8')); return String(v && v.version || ''); } catch (e) { return ''; }
+}
+// 写失败要如实返回 false：不能让人点了「跳过这个版本」下次还弹，还以为自己记错了
+function writeSkipVersion(version) {
+  try {
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.writeFileSync(skipFile(), JSON.stringify({ version: version, at: new Date().toISOString() }, null, 2));
+    return true;
+  } catch (e) { return false; }
+}
+// 只允许打开这两个站点的 https 链接：这个接口不能让页面变成「随便打开任意 URL」的通道
+const OPEN_URL_HOSTS = ['github.com', 'www.github.com', 'pan.quark.cn'];
+function openExternalUrl(value) {
+  let target;
+  try { target = new URL(String(value || '')); } catch (e) { throw fail('链接格式不对', 400); }
+  if (target.protocol !== 'https:') throw fail('只支持 https 链接', 400);
+  if (OPEN_URL_HOSTS.indexOf(target.hostname.toLowerCase()) < 0) throw fail('这个域名不在允许列表里', 400);
+  // 用系统默认浏览器打开：面板在浏览器里跑时也能用，不依赖 Electron
+  if (typeof openUrlHook === 'function') return openUrlHook(target.href).then(function () { return { ok: true, url: target.href }; });
+  spawn('rundll32.exe', ['url.dll,FileProtocolHandler', target.href], { windowsHide: true, detached: true, stdio: 'ignore' }).unref();
+  return { ok: true, url: target.href };
+}
+
+async function runUpdateCheck(current, ignoreSkip) {
+  // 「跳过这个版本」只表示别再自动提醒我；用户自己点「立即检查」时照样要能看到新版本
+  const skip = ignoreSkip ? '' : readSkipVersion();
+  try {
+    if (typeof updateHook === 'function') {
+      return await updateHook({ current: current, skipVersion: skip });
+    }
+    return await checkForUpdate({ current: current, skipVersion: skip, fetchJson: fetchJson });
+  } catch (e) {
+    // 联网失败不是错误：静默当「没有更新」，只留一句原因给界面/日志
+    return { hasUpdate: false, current: current, latest: '', pageUrl: RELEASES_PAGE, quarkUrl: QUARK_URL, error: (e && e.message) || String(e) };
+  }
+}
+
 function fetchJson(url, depth) {
   const level = depth || 0;
+  // 默认走 https；GIT_GUARD_UPDATE_API 指向本地假服务时允许 http，自测不用配证书
+  const client = /^http:\/\//i.test(String(url)) ? http : https;
   return new Promise(function (resolve, reject) {
-    const req = https.get(url, { headers: { 'User-Agent': 'GitQuietHelper', Accept: 'application/vnd.github+json' } }, function (res) {
+    const req = client.get(url, { headers: { 'User-Agent': 'GitQuietHelper', Accept: 'application/vnd.github+json' } }, function (res) {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && level < 5) {
         res.resume();
         resolve(fetchJson(new URL(res.headers.location, url).href, level + 1));
@@ -699,12 +789,18 @@ function stopMonitorChild() {
 let pickFolderHook = null;
 // 开机自启动是系统级动作，由宿主实现；浏览器模式下没有这个能力，界面要如实说
 let autoStartHook = null;
+// 更新检查也可以注入：测试里给假的发布信息，就不用真的连 GitHub
+let updateHook = null;
+// 打开外链也可以注入：测试里不能真的把浏览器弹出来
+let openUrlHook = null;
 
 export async function startPanel(options) {
   const opts = options || {};
   // 宿主（Electron 主进程）可以注入一个原生选目录对话框；浏览器里没有，界面就退回手填路径
   pickFolderHook = typeof opts.pickFolder === 'function' ? opts.pickFolder : null;
   autoStartHook = typeof opts.setAutoStart === 'function' ? opts.setAutoStart : null;
+  updateHook = typeof opts.checkUpdate === 'function' ? opts.checkUpdate : null;
+  openUrlHook = typeof opts.openUrl === 'function' ? opts.openUrl : null;
   if (opts.dataDir) {
     const dataDir = path.resolve(opts.dataDir);
     fs.mkdirSync(dataDir, { recursive: true });

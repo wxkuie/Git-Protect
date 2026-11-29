@@ -1131,3 +1131,123 @@ test('提交失败但 HEAD 没动时自动清理，不留下事务门禁', () =>
   assert.equal(git(r, 'rev-parse', 'HEAD'), head, 'HEAD 不能被改动');
   assert.match(git(r, 'status', '--porcelain'), /M a\.txt/, '工作区改动要保持原样');
 });
+
+test('版本号比较：只认三段数字，脏数据一律当没变化', async () => {
+  const { parseVersion, compareVersions } = await import('./update.mjs');
+  assert.deepEqual(parseVersion('v0.8.23'), [0, 8, 23]);
+  assert.deepEqual(parseVersion('0.9.0-beta.1'), [0, 9, 0], '后缀不影响比较');
+  assert.equal(parseVersion('1.0'), null, '两段式不认');
+  assert.equal(parseVersion(''), null);
+  assert.equal(compareVersions('0.8.23', '0.8.24'), -1);
+  assert.equal(compareVersions('0.9.0', '0.8.23'), 1);
+  assert.equal(compareVersions('v0.8.23', '0.8.23'), 0);
+  assert.equal(compareVersions('1.0.0', '1.0.0'), 0);
+  // 解析不了时返回 0：宁可少提示，也不要因为脏数据天天弹窗
+  assert.equal(compareVersions('abc', '0.8.23'), 0);
+  assert.equal(compareVersions(undefined, null), 0);
+});
+
+test('更新判断：新版本才提示，草稿/预发布/跳过都不提示', async () => {
+  const { readRelease, decideUpdate, QUARK_URL, RELEASES_PAGE } = await import('./update.mjs');
+  assert.equal(readRelease({ draft: true, tag_name: 'v0.9.0' }), null, '草稿不算发布');
+  assert.equal(readRelease({ prerelease: true, tag_name: 'v0.9.0' }), null, '预发布不推给普通用户');
+  assert.equal(readRelease({ tag_name: 'nightly' }), null, '不是版本号的 tag 不认');
+  const rel = readRelease({ tag_name: 'v0.8.24', html_url: 'https://github.com/wxkuie/Git-Protect/releases/tag/v0.8.24', published_at: '2026-12-01T00:00:00Z', body: '修复若干问题' });
+  assert.equal(rel.version, '0.8.24');
+  assert.equal(rel.pageUrl, 'https://github.com/wxkuie/Git-Protect/releases/tag/v0.8.24');
+
+  const fresh = decideUpdate('0.8.23', rel);
+  assert.equal(fresh.hasUpdate, true);
+  assert.equal(fresh.latest, '0.8.24');
+  assert.equal(fresh.quarkUrl, QUARK_URL, '夸克链接固定不变');
+  assert.equal(decideUpdate('0.8.24', rel).hasUpdate, false, '同版本不提示');
+  assert.equal(decideUpdate('0.9.0', rel).hasUpdate, false, '已比它新就不提示');
+  assert.equal(decideUpdate('0.8.23', rel, '0.8.24').hasUpdate, false, '点过「跳过这个版本」就不再提示');
+  assert.equal(decideUpdate('0.8.23', rel, '0.8.20').hasUpdate, true, '跳过的旧版本不影响新版本');
+  const none = decideUpdate('0.8.23', null);
+  assert.equal(none.hasUpdate, false);
+  assert.equal(none.pageUrl, RELEASES_PAGE, '查不到时也要给出发布页地址');
+});
+
+test('查更新失败时静默：不抛异常、不打扰用户', async () => {
+  const { checkForUpdate, RELEASES_PAGE } = await import('./update.mjs');
+  const failed = await checkForUpdate({
+    current: '0.8.23',
+    fetchJson: async () => { throw new Error('联网失败：ECONNREFUSED'); }
+  });
+  assert.equal(failed.hasUpdate, false);
+  assert.match(failed.error, /ECONNREFUSED/, '失败原因要留下，便于排查');
+  assert.equal(failed.pageUrl, RELEASES_PAGE);
+
+  const ok = await checkForUpdate({
+    current: '0.8.23',
+    fetchJson: async () => ({ tag_name: 'v0.8.25', html_url: 'https://github.com/wxkuie/Git-Protect/releases/tag/v0.8.25' })
+  });
+  assert.equal(ok.hasUpdate, true);
+  assert.equal(ok.latest, '0.8.25');
+
+  // 接口地址可以被 GIT_GUARD_UPDATE_API 覆盖（自测指向本地假服务用）
+  const seen = [];
+  const saved = process.env.GIT_GUARD_UPDATE_API;
+  process.env.GIT_GUARD_UPDATE_API = 'http://127.0.0.1:9/fake';
+  try { await checkForUpdate({ current: '0.8.23', fetchJson: async (u) => { seen.push(u); return { tag_name: 'v0.8.23' }; } }); }
+  finally { if (saved === undefined) delete process.env.GIT_GUARD_UPDATE_API; else process.env.GIT_GUARD_UPDATE_API = saved; }
+  assert.deepEqual(seen, ['http://127.0.0.1:9/fake']);
+});
+
+test('面板：更新检查接口、跳过此版本、外链白名单', async () => {
+  const { startPanel } = await import('./panel.mjs');
+  const originalState = process.env.GIT_GUARD_STATE;
+  const dir = fs.mkdtempSync(path.join(base, 'panel-update-'));
+  const opened = [];
+  let calls = 0;
+  // 用远高于真实版本的号：这条用例不该因为仓库当前版本号变了就红
+  let release = { version: '99.0.0', pageUrl: 'https://github.com/wxkuie/Git-Protect/releases/tag/v99.0.0', publishedAt: '2026-12-01T00:00:00Z' };
+  const panel = await startPanel({
+    port: 0, dataDir: dir, autoStartMonitor: false,
+    checkUpdate: async (ctx) => { calls++; const { decideUpdate } = await import('./update.mjs'); return decideUpdate(ctx.current, release, ctx.skipVersion); },
+    openUrl: async (url) => { opened.push(url); }
+  });
+  try {
+    const first = await (await fetch(panel.url + 'api/update')).json();
+    assert.equal(first.hasUpdate, true);
+    assert.equal(first.latest, '99.0.0');
+    assert.equal(first.quarkUrl, 'https://pan.quark.cn/s/90371f093e7b', '夸克链接要原样给出来');
+    assert.equal(calls, 1);
+    // 10 分钟缓存：再问一次不该再算
+    await (await fetch(panel.url + 'api/update')).json();
+    assert.equal(calls, 1, '缓存期内不重复检查');
+
+    // 跳过这个版本后，强刷也不再提示
+    const skip = await fetch(panel.url + 'api/update/skip', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ version: '99.0.0' }) });
+    assert.equal(skip.status, 200);
+    const afterSkip = await (await fetch(panel.url + 'api/update?force=1')).json();
+    assert.equal(afterSkip.hasUpdate, false, '跳过之后同一版本不再提示');
+    // 但用户自己点「立即检查」时不受跳过限制：跳过 = 别自动烦我，不是「永远别告诉我」
+    const manual = await (await fetch(panel.url + 'api/update?force=1&ignoreSkip=1')).json();
+    assert.equal(manual.hasUpdate, true, '手动检查要能重新看到被跳过的版本');
+    assert.equal(manual.latest, '99.0.0');
+    const badSkip = await fetch(panel.url + 'api/update/skip', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ version: 'latest' }) });
+    assert.equal(badSkip.status, 400, '版本号要校验');
+
+    // 外链白名单：只放行 github.com / pan.quark.cn 的 https
+    const open = (url) => fetch(panel.url + 'api/open-url', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url }) });
+    assert.equal((await open('https://github.com/wxkuie/Git-Protect/releases/latest')).status, 200);
+    assert.equal((await open('https://pan.quark.cn/s/90371f093e7b')).status, 200);
+    assert.deepEqual(opened, ['https://github.com/wxkuie/Git-Protect/releases/latest', 'https://pan.quark.cn/s/90371f093e7b']);
+    assert.equal((await open('https://evil.example/x')).status, 400, '不能变成随便打开 URL 的通道');
+    assert.equal((await open('http://github.com/x')).status, 400, '只允许 https');
+    assert.equal((await open('javascript:alert(1)')).status, 400);
+
+    // 关掉检查更新就不该联网（后端直接说 enabled:false）
+    await fetch(panel.url + 'api/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ config: { mode: 'remind', idleSeconds: 600, checkUpdates: false, projects: [] } }) });
+    const before = calls;
+    const off = await (await fetch(panel.url + 'api/update?force=1')).json();
+    assert.equal(off.enabled, false);
+    assert.equal(off.hasUpdate, false);
+    assert.equal(calls, before, '开关关掉后不许再联网');
+  } finally {
+    panel.stop();
+    if (originalState === undefined) delete process.env.GIT_GUARD_STATE; else process.env.GIT_GUARD_STATE = originalState;
+  }
+});

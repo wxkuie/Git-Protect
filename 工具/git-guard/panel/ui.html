@@ -153,6 +153,13 @@
   .prow input { flex: 1; }
   .linkbtn { border: none; background: none; color: var(--accent); cursor: pointer; font-size: 12px; padding: 0 2px; text-decoration: underline; }
   .linkbtn:hover { color: #1d4ed8; }
+  /* 新版本提示：两条下载入口并排，都是「点一下就跳浏览器」 */
+  .updlinks { display: flex; gap: 10px; flex-wrap: wrap; margin: 12px 0 6px; }
+  .updlinks button { flex: 1 1 190px; }
+  .updcard { border: 1px solid var(--line); background: #F8FAFC; border-radius: 8px; padding: 12px 14px; margin-top: 6px; }
+  .updcard .urow { display: flex; gap: 10px; align-items: baseline; font-size: 12.5px; }
+  .updcard .uk { flex: 0 0 74px; color: var(--muted); }
+  .updcard .uv { font-weight: 600; color: #111827; font-variant-numeric: tabular-nums; }
   .evlist { list-style: none; margin: 0; padding: 0; max-height: 148px; overflow-y: auto; font-size: 12px; }
   .evlist li { display: flex; align-items: center; gap: 8px; padding: 4px 0; border-bottom: 1px solid var(--line); color: #374151; }
   .evlist li:last-child { border-bottom: none; }
@@ -238,8 +245,11 @@
         <input type="number" id="idleMinutes" min="1" max="1440" class="tbn">
         <span class="tbunit">分钟后处理</span>
         <span class="tbspring"></span>
-        <label class="chk"><input type="checkbox" id="autoStart"> 开机自启动</label>
+        <label class="chk" title="开机后自动在后台起监视"><input type="checkbox" id="autoStart"> 开机自启</label>
         <span class="tbnone" id="autoStartNote" hidden></span>
+        <label class="chk" title="启动时向 GitHub 查一次有没有新版本；只发一个匿名请求，不上传任何数据"><input type="checkbox" id="checkUpdates"> 检查更新</label>
+        <button class="small" id="checkNow" title="现在就去查一次">立即检查</button>
+        <span class="tbnone" id="updateNote" hidden></span>
       </div>
       <div class="panehead">
         <span class="h" id="projCount">0 个项目</span>
@@ -317,6 +327,29 @@
   </div>
 </div>
 
+<div class="overlay" id="updOverlay" hidden>
+  <div class="dialog">
+    <h3>有新版本可以用了</h3>
+    <div class="dbody">
+      <div class="updcard">
+        <div class="urow"><span class="uk">当前版本</span><span class="uv" id="updCur"></span></div>
+        <div class="urow"><span class="uk">最新版本</span><span class="uv" id="updNew"></span></div>
+        <div class="urow"><span class="uk">发布时间</span><span class="uv" id="updDate"></span></div>
+      </div>
+      <p class="hintline">你要更新的话，两个地方二选一，装的是同一个安装包：</p>
+      <div class="updlinks">
+        <button class="primary" id="updGithub">打开发布页（GitHub）</button>
+        <button id="updQuark">打开夸克网盘</button>
+      </div>
+      <p class="hintline">不想现在装也没关系，点「稍后」关掉就行，下次启动还会提一次；不想再看到这一版就点「跳过这个版本」。</p>
+    </div>
+    <div class="dfoot">
+      <button id="updSkip">跳过这个版本</button>
+      <button class="primary" id="updLater">稍后</button>
+    </div>
+  </div>
+</div>
+
 <div class="blocker" id="blocker" hidden>
   <div class="bcard">
     <div class="bhead">
@@ -333,7 +366,7 @@
 </div>
 
 <script>
-  var state = { dirty: false, monitor: null, projects: [], server: [], discovered: [], branches: {}, scanned: false, defaults: null, pickedRoot: '', activity: [], selected: {}, lastEventTime: '' };
+  var state = { dirty: false, monitor: null, projects: [], server: [], discovered: [], branches: {}, scanned: false, defaults: null, pickedRoot: '', activity: [], update: null, selected: {}, lastEventTime: '' };
 
   function el(id) { return document.getElementById(id); }
   function esc(s) {
@@ -460,6 +493,9 @@
   function fillForm(c) {
     el('mode').value = c.mode || 'remind';
     el('autoStart').checked = !!c.autoStart;
+    // 默认是开的：第一次装完就该知道有新版本
+    el('checkUpdates').checked = c.checkUpdates !== false;
+    syncUpdateUi();
     // 秒是内部单位，界面按分钟填：让人自己除以 60 纯属添乱
     el('idleMinutes').value = Math.max(1, Math.round((c.idleSeconds || 600) / 60));
   }
@@ -485,6 +521,7 @@
       mode: el('mode').value,
       // 自启勾选框也要带上：不带的话服务端只能用默认值 false 补，保存一次就把开机自启关掉
       autoStart: !!el('autoStart').checked,
+      checkUpdates: !!el('checkUpdates').checked,
       idleSeconds: Math.round(Number(el('idleMinutes').value) * 60),
       projects: state.projects.map(function (p) {
         return { path: p.path, enabled: p.enabled, branch: p.branch };
@@ -689,31 +726,35 @@
     if (tab === 'log') { renderBlockers(); renderActivity(); loadLog(); }
   });
 
+  // 保存配置：手动点「保存」和改勾选框都走这里，避免两套逻辑慢慢长歪
+  async function saveConfig(cfg, quiet) {
+    var r = await api('/api/config', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ config: cfg })
+    });
+    state.dirty = false;
+    fillForm(r.config);
+    state.projects = (r.config.projects || []).map(function (p) { return Object.assign({}, p); });
+    renderProjects();
+    if (!quiet) setMsg(r.restarted ? '已保存，监视已按新配置重启' : '已保存', 'ok');
+    loadBranches();
+    if (state.embedded && state.projects.length && !(state.monitor && state.monitor.running)) {
+      try {
+        var started = await api('/api/monitor', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'start' })
+        });
+        state.monitor = started.monitor;
+        renderMonitor();
+      } catch (e) {}
+    }
+    loadAll();
+    return r;
+  }
+
   el('save').addEventListener('click', async function () {
     setMsg('保存中…', '');
-    try {
-      var r = await api('/api/config', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ config: readForm() })
-      });
-      state.dirty = false;
-      fillForm(r.config);
-      state.projects = (r.config.projects || []).map(function (p) { return Object.assign({}, p); });
-      renderProjects();
-      setMsg(r.restarted ? '已保存，监视已按新配置重启' : '已保存', 'ok');
-      loadBranches();
-      if (state.embedded && state.projects.length && !(state.monitor && state.monitor.running)) {
-        try {
-          var started = await api('/api/monitor', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ action: 'start' })
-          });
-          state.monitor = started.monitor;
-          renderMonitor();
-        } catch (e) {}
-      }
-      loadAll();
-    } catch (e) { setMsg(e.message, 'err'); }
+    try { await saveConfig(readForm(), false); } catch (e) { setMsg(e.message, 'err'); }
   });
 
   el('cancel').addEventListener('click', async function () {
@@ -1081,7 +1122,62 @@
     } catch (e) { setMsg('环境已就绪：' + e.message, 'ok'); }
     loadAll();
   });
-  checkPrereq().then(function (ok) { if (ok) loadAll().then(function () { loadBranches(); }); });
+  // 更新检查：启动时问一次后端（后端会缓存 10 分钟，重启应用才会真的再联网）
+  function showUpdate(d) {
+    state.update = d;
+    el('updCur').textContent = 'v' + (d.current || '?');
+    el('updNew').textContent = 'v' + (d.latest || '?');
+    el('updDate').textContent = d.publishedAt ? String(d.publishedAt).slice(0, 10) : '—';
+    el('updOverlay').hidden = false;
+  }
+  // manual=true 表示用户自己点的：即使之前「跳过这个版本」也要如实告诉他
+  async function checkUpdate(force, manual) {
+    try {
+      var d = await api('/api/update' + (force ? '?force=1' : '') + (manual ? '&ignoreSkip=1' : ''));
+      if (!d || d.enabled === false) return null;
+      if (d.hasUpdate) { showUpdate(d); return d; }
+      return d;
+    } catch (e) { return null; }
+  }
+  async function openExternal(url) {
+    try { await api('/api/open-url', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url: url }) }); }
+    catch (e) { setMsg('打不开链接：' + e.message, 'bad'); }
+  }
+  el('updGithub').addEventListener('click', function () { if (state.update) openExternal(state.update.pageUrl); });
+  el('updQuark').addEventListener('click', function () { if (state.update) openExternal(state.update.quarkUrl); });
+  el('updLater').addEventListener('click', function () { el('updOverlay').hidden = true; });
+  el('updSkip').addEventListener('click', async function () {
+    if (!state.update) { el('updOverlay').hidden = true; return; }
+    try { await api('/api/update/skip', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ version: state.update.latest }) }); } catch (e) {}
+    el('updOverlay').hidden = true;
+  });
+  // 勾选框本身就是要保存的配置项；关掉后再打开就立刻查一次，让人看到效果
+  function syncUpdateUi() {
+    el('checkNow').hidden = !el('checkUpdates').checked;
+    if (!el('checkUpdates').checked) el('updateNote').hidden = true;
+  }
+  el('checkUpdates').addEventListener('change', async function () {
+    syncUpdateUi();
+    try { await saveConfig(readForm(), true); } catch (e) { setMsg('保存失败：' + e.message, 'err'); return; }
+    if (el('checkUpdates').checked) checkUpdate(true);
+  });
+  // 手动检查：没有新版本要明确说一句，否则像按钮坏了
+  el('checkNow').addEventListener('click', async function () {
+    el('updateNote').hidden = true;
+    var d = await checkUpdate(true, true);
+    if (!d) { el('updateNote').textContent = '检查失败（没联网或被墙），稍后再试'; el('updateNote').hidden = false; return; }
+    if (d.hasUpdate) return;   // 弹层已经出来了
+    el('updateNote').textContent = '已是最新版本 v' + (d.current || '?');
+    el('updateNote').hidden = false;
+  });
+  checkPrereq().then(function (ok) {
+    if (!ok) return;
+    loadAll().then(function () {
+      loadBranches();
+      // 环境没问题、配置也读出来了，再问更新（关掉检查的话后端会直接说 enabled:false）
+      checkUpdate(false);
+    });
+  });
   // 项目多时单次刷新可能要好几秒，固定 5 秒轮询会排成一串，这里按上次耗时自适应拉开间隔。
   (function tick() {
     var wait = 5000;
